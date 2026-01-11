@@ -1,0 +1,166 @@
+# Azure Pipelines for CQRS API
+trigger:
+  branches:
+    include:
+    - main
+    - develop
+  paths:
+    exclude:
+    - docs/*
+    - README.md
+
+pr:
+  branches:
+    include:
+    - develop
+    - feature/*
+
+variables:
+  buildConfiguration: 'Release'
+  dotnetCoreVersion: '6.0.x'
+  solution: '**/*.sln'
+
+stages:
+- stage: Build
+  displayName: 'Build and Test'
+  jobs:
+  - job: Build
+    displayName: 'Build'
+    pool:
+      vmImage: 'windows-latest'
+    steps:
+    - task: UseDotNet@2
+      displayName: 'Use .NET 6 SDK'
+      inputs:
+        packageType: 'sdk'
+        version: '$(dotnetCoreVersion)'
+    
+    - task: DotNetCoreCLI@2
+      displayName: 'Restore NuGet packages'
+      inputs:
+        command: 'restore'
+        projects: '$(solution)'
+    
+    - task: DotNetCoreCLI@2
+      displayName: 'Build solution'
+      inputs:
+        command: 'build'
+        projects: '$(solution)'
+        arguments: '--configuration $(buildConfiguration) --no-restore'
+    
+    - task: DotNetCoreCLI@2
+      displayName: 'Run Unit Tests'
+      inputs:
+        command: 'test'
+        projects: 'tests/**/*.csproj'
+        arguments: '--configuration $(buildConfiguration) --no-build --logger trx --collect:"XPlat Code Coverage"'
+    
+    - task: PublishCodeCoverageResults@1
+      displayName: 'Publish Code Coverage'
+      inputs:
+        codeCoverageTool: 'Cobertura'
+        summaryFileLocation: '**/coverage.cobertura.xml'
+    
+    - task: DotNetCoreCLI@2
+      displayName: 'Publish Artifacts'
+      inputs:
+        command: 'publish'
+        projects: 'src/TestNest.Admin.API/TestNest.Admin.API.csproj'
+        arguments: '--configuration $(buildConfiguration) --output $(Build.ArtifactStagingDirectory)'
+        publishWebProjects: false
+        zipAfterPublish: true
+    
+    - task: PublishBuildArtifacts@1
+      displayName: 'Publish Build Artifacts'
+      inputs:
+        PathtoPublish: '$(Build.ArtifactStagingDirectory)'
+        ArtifactName: 'api-drop'
+
+- stage: CodeAnalysis
+  displayName: 'Code Analysis'
+  dependsOn: Build
+  condition: succeeded()
+  jobs:
+  - job: CodeAnalysis
+    displayName: 'Code Analysis'
+    pool:
+      vmImage: 'windows-latest'
+    steps:
+    - task: SonarQubePrepare@5
+      displayName: 'Prepare SonarQube Analysis'
+      inputs:
+        SonarQube: 'MySonarQube'
+        scannerMode: 'MSBuild'
+        projectKey: 'CQRSCleanApi'
+        projectName: 'CQRS Clean API'
+    
+    - task: SonarQubeAnalyze@5
+      displayName: 'Run SonarQube Analysis'
+      inputs:
+        projectKey: 'CQRSCleanApi'
+
+- stage: DeployDev
+  displayName: 'Deploy to Development'
+  dependsOn: Build
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/develop'))
+  jobs:
+  - deployment: DeployDev
+    displayName: 'Deploy to Dev'
+    environment: 'Development'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: AzureWebApp@1
+            displayName: 'Deploy to Azure Web App'
+            inputs:
+              azureSubscription: 'AzureDevOpsServiceConnection'
+              appType: 'webApp'
+              appName: 'CQRSCleanApi-Dev'
+              package: '$(Pipeline.Workspace)/api-drop/*.zip'
+              runtimeStack: 'DOTNETCORE'
+              startUpCommand: 'dotnet TestNest.Admin.API.dll'
+
+- stage: DeployStaging
+  displayName: 'Deploy to Staging'
+  dependsOn: Build
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - deployment: DeployStaging
+    displayName: 'Deploy to Staging'
+    environment: 'Staging'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: AzureWebApp@1
+            displayName: 'Deploy to Azure Web App'
+            inputs:
+              azureSubscription: 'AzureDevOpsServiceConnection'
+              appType: 'webApp'
+              appName: 'CQRSCleanApi-Staging'
+              package: '$(Pipeline.Workspace)/api-drop/*.zip'
+              runtimeStack: 'DOTNETCORE'
+              startUpCommand: 'dotnet TestNest.Admin.API.dll'
+
+- stage: DeployProd
+  displayName: 'Deploy to Production'
+  dependsOn: DeployStaging
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - deployment: DeployProd
+    displayName: 'Deploy to Production'
+    environment: 'Production'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: AzureWebApp@1
+            displayName: 'Deploy to Azure Web App'
+            inputs:
+              azureSubscription: 'AzureDevOpsServiceConnection'
+              appType: 'webApp'
+              appName: 'CQRSCleanApi-Prod'
+              package: '$(Pipeline.Workspace)/api-drop/*.zip'
+              runtimeStack: 'DOTNETCORE'
+              startUpCommand: 'dotnet TestNest.Admin.API.dll'

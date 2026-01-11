@@ -1,0 +1,104 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ develop ]
+
+env:
+  DOTNET_VERSION: '6.0.x'
+  SOLUTION_FILE: '**/*.sln'
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+      
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v3
+      with:
+        dotnet-version: ${{ env.DOTNET_VERSION }}
+    
+    - name: Cache NuGet packages
+      uses: actions/cache@v3
+      with:
+        path: ~/.nuget/packages
+        key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj') }}
+        restore-keys: |
+          ${{ runner.os }}-nuget-
+    
+    - name: Restore dependencies
+      run: dotnet restore ${{ env.SOLUTION_FILE }}
+      
+    - name: Build
+      run: dotnet build ${{ env.SOLUTION_FILE }} --configuration Release --no-restore
+    
+    - name: Run Unit Tests
+      run: dotnet test tests/TestNest.Admin.UnitTests/TestNest.Admin.UnitTests.csproj --configuration Release --no-build --logger trx --collect:"XPlat Code Coverage"
+      
+    - name: Run Integration Tests
+      run: dotnet test tests/TestNest.Admin.IntegrationTests/TestNest.Admin.IntegrationTests.csproj --configuration Release --no-build --logger trx
+    
+    - name: Upload test results
+      uses: actions/upload-artifact@v3
+      if: always()
+      with:
+        name: test-results
+        path: |
+          **/*.trx
+          **/*.coverage.cobertura.xml
+    
+    - name: Upload coverage to Codecov
+      uses: codecov/codecov-action@v3
+      with:
+        file: '**/coverage.cobertura.xml'
+        flags: unittests
+        name: codecov-umbrella
+    
+    - name: Publish artifacts
+      run: dotnet publish src/TestNest.Admin.API/TestNest.Admin.API.csproj --configuration Release --output artifacts/api-drop --no-build
+      
+    - name: Upload build artifacts
+      uses: actions/upload-artifact@v3
+      with:
+        name: api-drop
+        path: artifacts/api-drop
+
+  security-scan:
+    runs-on: windows-latest
+    needs: build-and-test
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+      
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v3
+      with:
+        dotnet-version: ${{ env.DOTNET_VERSION }}
+    
+    - name: Run security scan
+      run: |
+        dotnet tool install --global dotnet-sonarscanner
+        dotnet sonarscanner begin /k:"CQRSCleanApi" /d:"sonar.host.url=http://localhost:9000"
+        dotnet build ${{ env.SOLUTION_FILE }}
+        dotnet sonarscanner end /d:"sonar.host.url=http://localhost:9000"
+
+  deploy-dev:
+    runs-on: windows-latest
+    needs: build-and-test
+    if: github.ref == 'refs/heads/develop'
+    environment: development
+    steps:
+    - name: Download artifacts
+      uses: actions/download-artifact@v3
+      with:
+        name: api-drop
+        path: artifacts
+    
+    - name: Deploy to Azure Dev
+      run: |
+        echo "Deploying to development environment"
+        # Add Azure CLI deployment commands here
